@@ -63,6 +63,16 @@ NTFY_COOLDOWN_SECS=int(os.getenv("NTFY_COOLDOWN_SECS", "3600"))
 USER_AGENT=os.getenv("USER_AGENT", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 ENV_FILE=Path(__file__).parent / ".env"
 FLARESOLVERR_URL=os.getenv("FLARESOLVERR_URL", "http://localhost:8191").rstrip("/")
+# All upstream Perplexity traffic must use the assigned farm proxy.  The
+# session itself remains browserless while curl_cffi provides the Chrome TLS
+# fingerprint used by the web endpoint.
+PPLX_UPSTREAM_PROXY=os.getenv("PPLX_UPSTREAM_PROXY", "").strip()
+
+def _session_kwargs() -> dict:
+    kwargs={"impersonate": PPLX_IMPERSONATE}
+    if PPLX_UPSTREAM_PROXY:
+        kwargs["proxy"] = PPLX_UPSTREAM_PROXY
+    return kwargs
 
 _MODEL_DISPLAY_ALIASES={
     "pplx_pro": {"pplx_pro", "turbo"},
@@ -659,7 +669,7 @@ class PerplexityClient:
             session=cffi_requests.AsyncSession(
                 headers=DEFAULT_HEADERS.copy(),
                 cookies=self.cookies,
-                impersonate=PPLX_IMPERSONATE,
+                **_session_kwargs(),
             )
             try:
                 resp=await session.get(PPLX_AUTH_SESSION, timeout=30)
@@ -1048,7 +1058,7 @@ async def _validate_session_cookies(cookies: dict) -> Optional[dict]:
     session=cffi_requests.AsyncSession(
         headers=DEFAULT_HEADERS.copy(),
         cookies=cookies,
-        impersonate=PPLX_IMPERSONATE,
+        **_session_kwargs(),
     )
     try:
         resp=await session.get(PPLX_AUTH_SESSION)
