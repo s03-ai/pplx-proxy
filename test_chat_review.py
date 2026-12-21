@@ -50,11 +50,21 @@ class ChatReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsupported_generation_controls_are_rejected(self):
         base={'model': 'auto', 'messages': [{'role': 'user', 'content': 'hello'}]}
-        for control in ({'temperature': 0.2}, {'max_tokens': 10}, {'n': 2}, {'stop': ['end']}, {'response_format': {'type': 'json_object'}}, {'stream_options': {'include_usage': True}}):
+        for control in ({'temperature': 0.2}, {'max_tokens': 10}, {'n': 2}, {'stop': ['end']}, {'response_format': {'type': 'json_object'}}):
             with patch.object(server, 'get_client') as client:
                 response=await self.http.post('/v1/chat/completions', json={**base, **control})
                 self.assertEqual(response.status_code, 400, response.text)
                 client.assert_not_called()
+
+    async def test_stream_options_include_usage_is_compatible(self):
+        client=Client([{'delta': 'ok'}, {'done': True, 'answer': 'ok'}])
+        with patch.object(server, 'get_client', return_value=client):
+            response=await self.http.post('/v1/chat/completions', json={
+                'model': 'auto', 'stream': True, 'stream_options': {'include_usage': True},
+                'messages': [{'role': 'user', 'content': 'hello'}],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('[DONE]', response.text)
 
     async def test_real_user_prompt_keywords_are_preserved(self):
         result=server._prepare_pplx_from_messages([{'role': 'user', 'content': 'Explain ccsearch 技能'}], 'test')

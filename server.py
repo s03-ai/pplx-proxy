@@ -2500,8 +2500,9 @@ async def chat_completions(request: Request, _=Depends(verify_api_key)):
     if response_format is not None and response_format != {"type": "text"}:
         raise OpenAIAPIError(400, "Only text response_format is supported; use /v1/responses for best-effort JSON prompting", param="response_format")
     stream_options=body.get("stream_options")
-    if stream_options is not None and (not isinstance(stream_options, dict) or stream_options.get("include_usage") not in (None, False)):
-        raise OpenAIAPIError(400, "Streaming usage reporting is not supported", param="stream_options")
+    if stream_options is not None:
+        if not isinstance(stream_options, dict) or set(stream_options) - {"include_usage"} or not isinstance(stream_options.get("include_usage", False), bool):
+            raise OpenAIAPIError(400, "Only stream_options.include_usage is accepted", param="stream_options")
 
     # Validate messages
     if messages is None:
