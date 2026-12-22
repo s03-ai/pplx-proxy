@@ -680,6 +680,17 @@ class PerplexityClient:
             )
             try:
                 if self.skip_auth_check:
+                    # The auth endpoint also issues Cloudflare routing cookies
+                    # required by the SSE executor. Keep the response advisory
+                    # here and let the live chat probe decide whether the
+                    # account is actually usable.
+                    resp=await session.get(PPLX_AUTH_SESSION, timeout=30)
+                    log.info(
+                        "Perplexity isolated auth bootstrap: status=%s content_type=%s body_length=%s",
+                        resp.status_code,
+                        resp.headers.get("content-type", ""),
+                        len(resp.content or b""),
+                    )
                     self.session=session
                     self._initialized=True
                     log.info("Perplexity isolated session created; deferring auth check to live request")
