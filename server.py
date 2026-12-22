@@ -2516,6 +2516,16 @@ def _request_explicit_account(request: Request, body: dict) -> str:
     return str(value or "").strip()
 
 
+def _is_perplexity_auth_wall(text: str) -> bool:
+    value=str(text or "").lower()
+    return any(marker in value for marker in (
+        "sign up and repeat your request",
+        "register and try again",
+        "please sign in",
+        "log in to continue",
+    ))
+
+
 async def _chat_completions_impl(request: Request, body: dict, client=None, account_id: str | None = None):
     model_name=body.get("model", DEFAULT_MODEL)
     messages=body.get("messages", None)
@@ -2657,6 +2667,8 @@ async def _chat_completions_impl(request: Request, body: dict, client=None, acco
         raise OpenAIAPIError(502, "Upstream ended without a complete answer", err_type="upstream_error")
     reasoning_content="\n".join(thinking_parts) if thinking_parts else None
     full=_clean_response(full)
+    if _is_perplexity_auth_wall(full):
+        raise OpenAIAPIError(401, "Perplexity account session is not authenticated", err_type="authentication_error")
 
     # Store session for next turn
     _session_store(history, current_msg, full, resp_backend_uuid)
@@ -3067,6 +3079,8 @@ async def multi_account_chat_completions(account_id: str, request: Request, _=De
     if not completed or not full.strip():
         raise HTTPException(502, "Upstream ended without a complete answer")
     full=_clean_response(full)
+    if _is_perplexity_auth_wall(full):
+        raise HTTPException(401, "Perplexity account session is not authenticated")
     _session_store(prepared["history"], prepared["current_msg"], full, backend_uuid)
     msg={"role":"assistant", "content":full}
     if thinking_parts:
