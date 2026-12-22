@@ -718,6 +718,10 @@ Cookie age is reported in `/health`:
 
 ## 18. Troubleshooting
 
+### Multi-account session affinity
+
+With `PPLX_MULTIACCOUNT_KEY` configured, use `X-Session-Id` or `conversation_id` on every turn of a chat. The first identifier is assigned the next healthy account, and subsequent turns remain on that account until `PPLX_SESSION_AFFINITY_TTL_SECONDS` elapses. New identifiers rotate across healthy accounts. The default `PPLX_ACCOUNT_CONCURRENCY=1` serializes requests per account while keeping other accounts available in parallel. `GET /admin/accounts` reports only account metadata and routing counters.
+
 ### "No cookies available" on startup
 Set `PPLX_COOKIE` in `.env`.
 

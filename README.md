@@ -46,6 +46,8 @@ Set a Fernet key in `PPLX_MULTIACCOUNT_KEY` and keep the default encrypted store
 
 Each account has its own cookie jar and `PerplexityClient`. The proxy never pools cookies across accounts.
 
+When multi-account mode is enabled, the shared `POST /v1/chat/completions` endpoint routes requests without exposing account cookies to clients. A stable `X-Session-Id`, `X-Conversation-Id`, `X-Chat-Id`, `conversation_id`, or `session_id` keeps all turns on the same account until the affinity TTL expires. A new session is assigned the next healthy account in round-robin order. `PPLX_ACCOUNT_CONCURRENCY=1` serializes work per account while allowing different accounts to process requests concurrently. Send `X-PPLX-Account-Id` only when an operator or routing layer needs an explicit account.
+
 Choose one startup mode:
 
 | Mode | Command | Includes |

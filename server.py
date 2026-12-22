@@ -70,6 +70,8 @@ FLARESOLVERR_URL=os.getenv("FLARESOLVERR_URL", "http://localhost:8191").rstrip("
 PPLX_UPSTREAM_PROXY=os.getenv("PPLX_UPSTREAM_PROXY", "").strip()
 PPLX_MULTIACCOUNT_KEY=os.getenv("PPLX_MULTIACCOUNT_KEY", "").strip()
 PPLX_MULTIACCOUNT_STORE=Path(os.getenv("PPLX_MULTIACCOUNT_STORE", str(DATA_DIR / ".multi_account_sessions.json")))
+PPLX_SESSION_AFFINITY_TTL_SECONDS=int(os.getenv("PPLX_SESSION_AFFINITY_TTL_SECONDS", "1800"))
+PPLX_ACCOUNT_CONCURRENCY=int(os.getenv("PPLX_ACCOUNT_CONCURRENCY", "1"))
 
 def _session_kwargs() -> dict:
     kwargs={"impersonate": PPLX_IMPERSONATE}
@@ -1057,6 +1059,8 @@ multi_account_manager=MultiAccountSessionManager(
     PPLX_MULTIACCOUNT_STORE,
     PPLX_MULTIACCOUNT_KEY,
     lambda cookies: PerplexityClient(cookies),
+    affinity_ttl_seconds=PPLX_SESSION_AFFINITY_TTL_SECONDS,
+    account_concurrency=PPLX_ACCOUNT_CONCURRENCY,
 )
 
 
@@ -2472,9 +2476,25 @@ async def _read_json_object(request):
     return body
 
 
-@app.post("/v1/chat/completions")
-async def chat_completions(request: Request, _=Depends(verify_api_key)):
-    body=await _read_json_object(request)
+def _request_affinity_key(request: Request, body: dict) -> str:
+    """Extract a stable chat identifier without using prompt text as identity."""
+    for header in ("x-session-id", "x-conversation-id", "x-chat-id"):
+        value=request.headers.get(header)
+        if value:
+            return value
+    for field in ("session_id", "sessionId", "conversation_id", "conversationId", "chat_id", "chatId", "prompt_cache_key"):
+        value=body.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _request_explicit_account(request: Request, body: dict) -> str:
+    value=request.headers.get("x-pplx-account-id") or body.get("pplx_account_id")
+    return str(value or "").strip()
+
+
+async def _chat_completions_impl(request: Request, body: dict, client=None, account_id: str | None = None):
     model_name=body.get("model", DEFAULT_MODEL)
     messages=body.get("messages", None)
     stream=body.get("stream", False)
@@ -2573,17 +2593,20 @@ async def chat_completions(request: Request, _=Depends(verify_api_key)):
     current_msg=prepared["current_msg"]
     follow_up_uuid=prepared["follow_up_uuid"]
 
-    client=get_client()
+    client=client or get_client()
     if attachment_refs:
         client=_AttachmentClient(client, attachment_refs)
     cid=f"chatcmpl-{uuid4().hex[:12]}"
     created=int(time.time())
 
     if stream:
+        stream_headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        if account_id:
+            stream_headers["X-PPLX-Account-Id"]=account_id
         return StreamingResponse(
             _stream_openai(client, query, mode, model_pref, model_name, cid, created, sources, language, follow_up_uuid, history, current_msg),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=stream_headers,
         )
 
     full=""
@@ -2626,12 +2649,45 @@ async def chat_completions(request: Request, _=Depends(verify_api_key)):
     msg={"role": "assistant", "content": full}
     if reasoning_content:
         msg["reasoning_content"]=reasoning_content
-    return {
+    response={
         "id": cid, "object": "chat.completion", "created": created, "model": model_name,
         "system_fingerprint": None,
         "choices": [{"index": 0, "message": msg, "finish_reason": "stop", "logprobs": None}],
         "usage": {"prompt_tokens": len(query)//4, "completion_tokens": len(full)//4, "total_tokens": len(query)//4+len(full)//4},
     }
+    if account_id:
+        response["route"]={"kind": "pplx_proxy", "account_id": account_id}
+    return response
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request, _=Depends(verify_api_key)):
+    body=await _read_json_object(request)
+    if multi_account_manager.enabled:
+        try:
+            account_id=await multi_account_manager.resolve_account(
+                session_key=_request_affinity_key(request, body),
+                explicit_account_id=_request_explicit_account(request, body),
+            )
+            client=await multi_account_manager.get_client(account_id)
+            if body.get("stream"):
+                result=await _chat_completions_impl(request, body, client=client, account_id=account_id)
+                original_iterator=result.body_iterator
+
+                async def stream_with_account_slot():
+                    async with multi_account_manager.request_slot(account_id):
+                        async for chunk in original_iterator:
+                            yield chunk
+
+                result.body_iterator=stream_with_account_slot()
+                return result
+            async with multi_account_manager.request_slot(account_id):
+                return await _chat_completions_impl(request, body, client=client, account_id=account_id)
+        except MultiAccountDisabled as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(404, "Perplexity account session not found") from exc
+    return await _chat_completions_impl(request, body)
 
 
 async def _stream_openai(client, query, mode, model_pref, model_name, cid, created, sources, language, follow_up_uuid=None, history=None, current_msg=None):
@@ -2883,7 +2939,11 @@ async def _discover_known_missing_models(client, report: dict, sleep_seconds: fl
 @app.get("/admin/accounts")
 async def multi_account_list(_=Depends(verify_api_key)):
     """List multi-account session metadata without exposing cookies."""
-    return {"enabled": multi_account_manager.enabled, "accounts": multi_account_manager.list_accounts()}
+    return {
+        "enabled": multi_account_manager.enabled,
+        "accounts": multi_account_manager.list_accounts(),
+        "routing": multi_account_manager.session_stats(),
+    }
 
 
 @app.put("/admin/accounts/{account_id}/session")
@@ -2891,7 +2951,8 @@ async def multi_account_put_session(account_id: str, request: Request, _=Depends
     """Validate and store one account's Perplexity session independently."""
     body=await _read_json_object(request)
     try:
-        result=await multi_account_manager.put_session(account_id, str(body.get("session_token") or ""))
+        session_value=body.get("cookies") or body.get("session_token")
+        result=await multi_account_manager.put_session(account_id, session_value)
     except MultiAccountDisabled as exc:
         raise HTTPException(503, str(exc)) from exc
     except KeyError as exc:
