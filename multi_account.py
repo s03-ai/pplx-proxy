@@ -25,7 +25,7 @@ class MultiAccountSessionManager:
         self,
         store_path: Path,
         encryption_key: str,
-        client_factory: Callable[[dict[str, str]], Any],
+        client_factory: Callable[[dict[str, str], str], Any],
         affinity_ttl_seconds: int | None = None,
         account_concurrency: int | None = None,
     ):
@@ -106,20 +106,22 @@ class MultiAccountSessionManager:
                 return cookies
         return {"__Secure-next-auth.session-token": value}
 
-    async def put_session(self, account_id: str, session_token: str) -> dict[str, Any]:
+    async def put_session(self, account_id: str, session_token: Any, proxy_url: str = "") -> dict[str, Any]:
         if not self.enabled:
             raise MultiAccountDisabled("multi-account session storage is not configured")
         aid=str(account_id or "").strip()
         if not aid:
             raise ValueError("account_id is required")
         cookies=self._cookie_dict(session_token)
-        client=self.client_factory(cookies)
+        client=self.client_factory(cookies, str(proxy_url or "").strip())
         await client.init()
         client.sync_cookies_from_session()
         cookies=dict(client.cookies)
-        encrypted=self._fernet.encrypt(json.dumps(cookies, ensure_ascii=False).encode()).decode()
+        encrypted=self._fernet.encrypt(
+            json.dumps({"cookies": cookies, "proxy_url": str(proxy_url or "").strip()}, ensure_ascii=False).encode()
+        ).decode()
         async with self._store_lock:
-            self._records[aid]={"cookie": encrypted, "updated_at": time.time(), "state": "active"}
+            self._records[aid]={"session": encrypted, "updated_at": time.time(), "state": "active"}
             self._save()
             old=self._clients.pop(aid, None)
             if old is not None and old is not client:
@@ -127,17 +129,24 @@ class MultiAccountSessionManager:
             self._clients[aid]=client
         return {"account_id": aid, "state": "active", "updated_at": self._records[aid]["updated_at"]}
 
-    def _decrypt(self, account_id: str) -> dict[str, str]:
+    def _decrypt_session(self, account_id: str) -> tuple[dict[str, str], str]:
         if not self.enabled:
             raise MultiAccountDisabled("multi-account session storage is not configured")
         record=self._records.get(account_id)
-        if not record or not record.get("cookie"):
+        encrypted=record.get("session") or record.get("cookie") if record else ""
+        if not encrypted:
             raise KeyError(account_id)
         try:
-            raw=self._fernet.decrypt(str(record["cookie"]).encode())
-            cookies=json.loads(raw.decode())
+            raw=self._fernet.decrypt(str(encrypted).encode())
+            payload=json.loads(raw.decode())
         except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("stored Perplexity session is invalid") from exc
+        if isinstance(payload, dict) and isinstance(payload.get("cookies"), dict):
+            cookies=payload["cookies"]
+            proxy_url=str(payload.get("proxy_url") or "")
+        else:
+            cookies=payload
+            proxy_url=""
         if not isinstance(cookies, dict) or not cookies:
             raise ValueError("stored Perplexity session is empty")
         if not cookies.get("__Secure-next-auth.session-token") and not (
@@ -145,7 +154,7 @@ class MultiAccountSessionManager:
             and any(str(name).startswith("__Secure-pplx.session.") for name in cookies)
         ):
             raise ValueError("stored Perplexity session is missing supported session cookies")
-        return {str(k): str(v) for k, v in cookies.items() if k and v}
+        return {str(k): str(v) for k, v in cookies.items() if k and v}, proxy_url
 
     async def get_client(self, account_id: str):
         aid=str(account_id or "").strip()
@@ -154,7 +163,8 @@ class MultiAccountSessionManager:
         async with self._lock_for(aid):
             client=self._clients.get(aid)
             if client is None:
-                client=self.client_factory(self._decrypt(aid))
+                cookies, proxy_url=self._decrypt_session(aid)
+                client=self.client_factory(cookies, proxy_url)
                 await client.init()
                 self._clients[aid]=client
             return client

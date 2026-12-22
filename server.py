@@ -73,10 +73,10 @@ PPLX_MULTIACCOUNT_STORE=Path(os.getenv("PPLX_MULTIACCOUNT_STORE", str(DATA_DIR /
 PPLX_SESSION_AFFINITY_TTL_SECONDS=int(os.getenv("PPLX_SESSION_AFFINITY_TTL_SECONDS", "1800"))
 PPLX_ACCOUNT_CONCURRENCY=int(os.getenv("PPLX_ACCOUNT_CONCURRENCY", "1"))
 
-def _session_kwargs() -> dict:
+def _session_kwargs(proxy_override: str = "") -> dict:
     kwargs={"impersonate": PPLX_IMPERSONATE}
-    if PPLX_UPSTREAM_PROXY:
-        kwargs["proxy"] = PPLX_UPSTREAM_PROXY
+    if proxy_override or PPLX_UPSTREAM_PROXY:
+        kwargs["proxy"] = proxy_override or PPLX_UPSTREAM_PROXY
     return kwargs
 
 _MODEL_DISPLAY_ALIASES={
@@ -661,8 +661,9 @@ async def _iter_sse_events(response):
 class PerplexityClient:
     """Async Perplexity client using SSE endpoint with curl_cffi."""
 
-    def __init__(self, cookies: dict):
+    def __init__(self, cookies: dict, proxy_url: str = ""):
         self.cookies=cookies
+        self.proxy_url=str(proxy_url or "").strip()
         self.session: Optional[cffi_requests.AsyncSession]=None
         self._initialized=False
         self._init_lock=asyncio.Lock()
@@ -674,7 +675,7 @@ class PerplexityClient:
             session=cffi_requests.AsyncSession(
                 headers=DEFAULT_HEADERS.copy(),
                 cookies=self.cookies,
-                **_session_kwargs(),
+                **_session_kwargs(self.proxy_url),
             )
             try:
                 resp=await session.get(PPLX_AUTH_SESSION, timeout=30)
@@ -1058,7 +1059,7 @@ def get_client() -> PerplexityClient:
 multi_account_manager=MultiAccountSessionManager(
     PPLX_MULTIACCOUNT_STORE,
     PPLX_MULTIACCOUNT_KEY,
-    lambda cookies: PerplexityClient(cookies),
+    lambda cookies, proxy_url: PerplexityClient(cookies, proxy_url=proxy_url),
     affinity_ttl_seconds=PPLX_SESSION_AFFINITY_TTL_SECONDS,
     account_concurrency=PPLX_ACCOUNT_CONCURRENCY,
 )
@@ -2952,7 +2953,11 @@ async def multi_account_put_session(account_id: str, request: Request, _=Depends
     body=await _read_json_object(request)
     try:
         session_value=body.get("cookies") or body.get("session_token")
-        result=await multi_account_manager.put_session(account_id, session_value)
+        result=await multi_account_manager.put_session(
+            account_id,
+            session_value,
+            proxy_url=str(body.get("proxy_url") or "").strip(),
+        )
     except MultiAccountDisabled as exc:
         raise HTTPException(503, str(exc)) from exc
     except KeyError as exc:
