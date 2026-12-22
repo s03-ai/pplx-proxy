@@ -50,9 +50,28 @@ class ChatReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsupported_generation_controls_are_rejected(self):
         base={'model': 'auto', 'messages': [{'role': 'user', 'content': 'hello'}]}
-        for control in ({'temperature': 0.2}, {'max_tokens': 10}, {'n': 2}, {'stop': ['end']}, {'response_format': {'type': 'json_object'}}):
+        for control in ({'temperature': 0.2}, {'n': 2}, {'stop': ['end']}, {'response_format': {'type': 'json_object'}}):
             with patch.object(server, 'get_client') as client:
                 response=await self.http.post('/v1/chat/completions', json={**base, **control})
+                self.assertEqual(response.status_code, 400, response.text)
+                client.assert_not_called()
+
+    async def test_openai_token_limits_are_accepted_for_compatibility(self):
+        for field in ('max_tokens', 'max_completion_tokens'):
+            client=Client([{'done': True, 'answer': 'ok'}])
+            with patch.object(server, 'get_client', return_value=client):
+                response=await self.http.post('/v1/chat/completions', json={
+                    **{'model': 'auto', 'messages': [{'role': 'user', 'content': 'hello'}]},
+                    field: 128,
+                })
+            self.assertEqual(response.status_code, 200, response.text)
+
+        for field, value in (('max_tokens', 0), ('max_completion_tokens', True)):
+            with patch.object(server, 'get_client') as client:
+                response=await self.http.post('/v1/chat/completions', json={
+                    **{'model': 'auto', 'messages': [{'role': 'user', 'content': 'hello'}]},
+                    field: value,
+                })
                 self.assertEqual(response.status_code, 400, response.text)
                 client.assert_not_called()
 

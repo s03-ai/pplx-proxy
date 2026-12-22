@@ -2491,7 +2491,14 @@ async def chat_completions(request: Request, _=Depends(verify_api_key)):
         value=body.get(name)
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value != default):
             raise OpenAIAPIError(400, f"Custom {name} is not supported by Perplexity", param=name)
-    for name in ("max_tokens", "max_completion_tokens", "stop", "seed", "logit_bias", "top_logprobs"):
+    # OmniRoute and many OpenAI-compatible clients send max_tokens by default.
+    # Perplexity Web does not expose a server-side output-token limit, so accept
+    # a valid OpenAI value for compatibility and omit it from the upstream call.
+    for name in ("max_tokens", "max_completion_tokens"):
+        value=body.get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+            raise OpenAIAPIError(400, f"{name} must be a positive integer", param=name)
+    for name in ("stop", "seed", "logit_bias", "top_logprobs"):
         if body.get(name) is not None:
             raise OpenAIAPIError(400, f"{name} is not supported by Perplexity", param=name)
     if body.get("logprobs") not in (None, False):
