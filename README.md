@@ -35,9 +35,16 @@ All queries use `search_focus: "internet"` — Perplexity's built-in web search 
 - **Push notifications** — [ntfy.sh](https://ntfy.sh) alerts on cookie expiry or authentication failure
 - **Debug chat UI** — `/chat` page with tools toggle, thinking toggle, streaming toggle, and **OpenAI format validator**
 - **Dynamic model management** — add/remove models at runtime via admin API
+- **Multi-account sessions** — optional encrypted per-account cookies and isolated clients. Enable with `PPLX_MULTIACCOUNT_KEY`.
 - **Full input validation** — proper error messages for every malformed request
 
 ## Quick Start
+
+### Multi-account mode
+
+Set a Fernet key in `PPLX_MULTIACCOUNT_KEY` and keep the default encrypted store under `DATA_DIR`. Register a session with `PUT /admin/accounts/{account_id}/session`, inspect it with `GET /admin/accounts/{account_id}/health`, and send isolated requests to `POST /v1/accounts/{account_id}/chat/completions`. The legacy singleton endpoints remain available when the key is empty.
+
+Each account has its own cookie jar and `PerplexityClient`. The proxy never pools cookies across accounts.
 
 Choose one startup mode:
 

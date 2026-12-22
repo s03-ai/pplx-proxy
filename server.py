@@ -32,6 +32,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 from curl_cffi import requests as cffi_requests
+from multi_account import MultiAccountDisabled, MultiAccountSessionManager
 
 
 class UpstreamError(RuntimeError):
@@ -67,6 +68,8 @@ FLARESOLVERR_URL=os.getenv("FLARESOLVERR_URL", "http://localhost:8191").rstrip("
 # session itself remains browserless while curl_cffi provides the Chrome TLS
 # fingerprint used by the web endpoint.
 PPLX_UPSTREAM_PROXY=os.getenv("PPLX_UPSTREAM_PROXY", "").strip()
+PPLX_MULTIACCOUNT_KEY=os.getenv("PPLX_MULTIACCOUNT_KEY", "").strip()
+PPLX_MULTIACCOUNT_STORE=Path(os.getenv("PPLX_MULTIACCOUNT_STORE", str(DATA_DIR / ".multi_account_sessions.json")))
 
 def _session_kwargs() -> dict:
     kwargs={"impersonate": PPLX_IMPERSONATE}
@@ -1048,6 +1051,13 @@ def get_client() -> PerplexityClient:
             raise OpenAIAPIError(503, "No cookies available. Set PPLX_COOKIE in .env or run cookie refresh.", err_type="server_error")
         _client=PerplexityClient(cookies)
     return _client
+
+
+multi_account_manager=MultiAccountSessionManager(
+    PPLX_MULTIACCOUNT_STORE,
+    PPLX_MULTIACCOUNT_KEY,
+    lambda cookies: PerplexityClient(cookies),
+)
 
 
 async def _validate_session_cookies(cookies: dict) -> Optional[dict]:
@@ -2870,6 +2880,122 @@ async def _discover_known_missing_models(client, report: dict, sleep_seconds: fl
     return changed
 
 
+@app.get("/admin/accounts")
+async def multi_account_list(_=Depends(verify_api_key)):
+    """List multi-account session metadata without exposing cookies."""
+    return {"enabled": multi_account_manager.enabled, "accounts": multi_account_manager.list_accounts()}
+
+
+@app.put("/admin/accounts/{account_id}/session")
+async def multi_account_put_session(account_id: str, request: Request, _=Depends(verify_api_key)):
+    """Validate and store one account's Perplexity session independently."""
+    body=await _read_json_object(request)
+    try:
+        result=await multi_account_manager.put_session(account_id, str(body.get("session_token") or ""))
+    except MultiAccountDisabled as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (ValueError, UpstreamError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return result
+
+
+@app.get("/admin/accounts/{account_id}/health")
+async def multi_account_health(account_id: str, _=Depends(verify_api_key)):
+    try:
+        return await multi_account_manager.health(account_id)
+    except MultiAccountDisabled as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "Perplexity account session not found") from exc
+    except (ValueError, UpstreamError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/v1/accounts/{account_id}/models")
+async def multi_account_models(account_id: str, _=Depends(verify_api_key)):
+    try:
+        await multi_account_manager.get_client(account_id)
+    except MultiAccountDisabled as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "Perplexity account session not found") from exc
+    except (ValueError, UpstreamError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"object": "list", "data": [{"id": mid, "object": "model", "owned_by": "perplexity"} for mid in get_model_map()]}
+
+
+@app.post("/v1/accounts/{account_id}/chat/completions")
+async def multi_account_chat_completions(account_id: str, request: Request, _=Depends(verify_api_key)):
+    """Run a chat request against one isolated Perplexity account session."""
+    body=await _read_json_object(request)
+    messages=body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise HTTPException(400, "messages must be a non-empty array")
+    if body.get("tools") or body.get("functions"):
+        raise HTTPException(400, "Function calling is not supported", headers={"X-PPLX-Route": "external"})
+    model_name=str(body.get("model") or DEFAULT_MODEL)
+    mm=get_model_map()
+    if model_name not in mm:
+        raise HTTPException(400, f"Unknown model: {model_name}")
+    mode, model_pref=mm[model_name]
+    if body.get("thinking") or body.get("reasoning_effort") not in (None, "none"):
+        if model_name in _THINKING_MAP or MODEL_REGISTRY.models.get(model_name, {}).get("picker_verified"):
+            mode, model_pref=_thinking_model_entry(model_name, mm[model_name])
+    prepared=_prepare_pplx_from_messages(messages, "multi_account_chat")
+    client=await multi_account_manager.get_client(account_id)
+    cid=f"chatcmpl-{uuid4().hex[:12]}"
+    created=int(time.time())
+    language=str(body.get("language") or "en-US")
+    sources=body.get("sources") or ["web"]
+    if not isinstance(sources, list):
+        raise HTTPException(400, "sources must be an array")
+    if body.get("stream"):
+        return StreamingResponse(
+            _stream_openai(client, prepared["query"], mode, model_pref, model_name, cid, created, sources, language, prepared["follow_up_uuid"], prepared["history"], prepared["current_msg"]),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-PPLX-Route": "external"},
+        )
+    full=""
+    backend_uuid=None
+    actual_model=None
+    thinking_parts=[]
+    completed=False
+    async with aclosing(client.search(prepared["query"], mode, model_pref, sources, language, prepared["follow_up_uuid"])) as upstream:
+        async for chunk in upstream:
+            backend_uuid=chunk.get("backend_uuid", backend_uuid)
+            actual_model=chunk.get("actual_model", actual_model)
+            if chunk.get("error"):
+                raise HTTPException(502, chunk)
+            if chunk.get("thinking"):
+                thinking_parts.append(chunk["thinking"])
+            elif chunk.get("done"):
+                full=chunk.get("answer", full)
+                actual_model=chunk.get("actual_model", actual_model)
+                completed=True
+                break
+            else:
+                full=chunk.get("answer", full)
+    if not completed or not full.strip():
+        raise HTTPException(502, "Upstream ended without a complete answer")
+    full=_clean_response(full)
+    _session_store(prepared["history"], prepared["current_msg"], full, backend_uuid)
+    msg={"role":"assistant", "content":full}
+    if thinking_parts:
+        msg["reasoning_content"]="\n".join(thinking_parts)
+    return {
+        "id":cid,
+        "object":"chat.completion",
+        "created":created,
+        "model":model_name,
+        "system_fingerprint":None,
+        "choices":[{"index":0,"message":msg,"finish_reason":"stop","logprobs":None}],
+        "usage":{"prompt_tokens":len(prepared["query"])//4,"completion_tokens":len(full)//4,"total_tokens":len(prepared["query"])//4+len(full)//4},
+        "route":{"kind":"pplx_proxy","account_id":account_id},
+    }
+
+
 @app.post("/admin/discover-models")
 async def discover_models(request: Request, _=Depends(verify_api_key)):
     """Refresh from Perplexity's authenticated picker and report cache state."""
@@ -3357,6 +3483,7 @@ async def _service_lifespan(a):
             _rate_limit_refresh_task=None
             if _client is not None:
                 await _client.close()
+            await multi_account_manager.close()
 
 app.router.lifespan_context=_service_lifespan
 
