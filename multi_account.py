@@ -255,6 +255,7 @@ class MultiAccountSessionManager:
             "cookie_age_seconds": max(0, int(time.time()-float(self._records[str(account_id)].get("updated_at", time.time())))),
             "models_available": True,
             "session_initialized": bool(client.session),
+            "cookie_names": sorted(str(name) for name in client.cookies if name),
         }
 
     def list_accounts(self) -> list[dict[str, Any]]:

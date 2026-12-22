@@ -1227,6 +1227,7 @@ async def health():
     flaresolverr_status="unavailable" if _rate_limit.get("last_error") else "ok" if _rate_limit.get("updated_at") else "unknown"
     return {
         "status": "ok", "service": "pplx-proxy", "cookie_age_hours": cache_age,
+        "configured_cookie_names": sorted(str(name) for name in load_cookies() if name),
         "configured_session": dict(_configured_session_state),
         "model_discovery": MODEL_REGISTRY.status(),
         "remaining_pro": _rate_limit.get("remaining_pro"),
