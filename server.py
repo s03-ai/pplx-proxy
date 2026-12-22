@@ -661,9 +661,10 @@ async def _iter_sse_events(response):
 class PerplexityClient:
     """Async Perplexity client using SSE endpoint with curl_cffi."""
 
-    def __init__(self, cookies: dict, proxy_url: str = ""):
+    def __init__(self, cookies: dict, proxy_url: str = "", skip_auth_check: bool = False):
         self.cookies=cookies
         self.proxy_url=str(proxy_url or "").strip()
+        self.skip_auth_check=bool(skip_auth_check)
         self.session: Optional[cffi_requests.AsyncSession]=None
         self._initialized=False
         self._init_lock=asyncio.Lock()
@@ -678,6 +679,11 @@ class PerplexityClient:
                 **_session_kwargs(self.proxy_url),
             )
             try:
+                if self.skip_auth_check:
+                    self.session=session
+                    self._initialized=True
+                    log.info("Perplexity isolated session created; deferring auth check to live request")
+                    return
                 resp=await session.get(PPLX_AUTH_SESSION, timeout=30)
                 if resp.status_code != 200:
                     log.warning(
@@ -1073,7 +1079,7 @@ def get_client() -> PerplexityClient:
 multi_account_manager=MultiAccountSessionManager(
     PPLX_MULTIACCOUNT_STORE,
     PPLX_MULTIACCOUNT_KEY,
-    lambda cookies, proxy_url: PerplexityClient(cookies, proxy_url=proxy_url),
+    lambda cookies, proxy_url: PerplexityClient(cookies, proxy_url=proxy_url, skip_auth_check=True),
     affinity_ttl_seconds=PPLX_SESSION_AFFINITY_TTL_SECONDS,
     account_concurrency=PPLX_ACCOUNT_CONCURRENCY,
 )
