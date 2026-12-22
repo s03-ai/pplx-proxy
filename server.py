@@ -1055,6 +1055,15 @@ def load_cookies() -> dict:
 
     return _configured_cookies()
 
+
+def _shared_transport_cookies() -> dict[str, str]:
+    """Return only non-auth Cloudflare transport cookies from the singleton cache."""
+    return {
+        str(name): str(value)
+        for name, value in load_cookies().items()
+        if str(name) in {"__cf_bm", "__cflb"} and value
+    }
+
 def _cookie_dict(cookies) -> dict:
     """Return a plain string dictionary from a cookie mapping or cookie jar."""
     try:
@@ -1090,7 +1099,11 @@ def get_client() -> PerplexityClient:
 multi_account_manager=MultiAccountSessionManager(
     PPLX_MULTIACCOUNT_STORE,
     PPLX_MULTIACCOUNT_KEY,
-    lambda cookies, proxy_url: PerplexityClient(cookies, proxy_url=proxy_url, skip_auth_check=True),
+    lambda cookies, proxy_url: PerplexityClient(
+        {**_shared_transport_cookies(), **cookies},
+        proxy_url=proxy_url,
+        skip_auth_check=True,
+    ),
     affinity_ttl_seconds=PPLX_SESSION_AFFINITY_TTL_SECONDS,
     account_concurrency=PPLX_ACCOUNT_CONCURRENCY,
 )
