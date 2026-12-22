@@ -680,9 +680,23 @@ class PerplexityClient:
             try:
                 resp=await session.get(PPLX_AUTH_SESSION, timeout=30)
                 if resp.status_code != 200:
+                    log.warning(
+                        "Perplexity session auth rejected: status=%s content_type=%s body_length=%s",
+                        resp.status_code,
+                        resp.headers.get("content-type", ""),
+                        len(resp.content or b""),
+                    )
                     raise UpstreamError(f"Perplexity session initialization failed: HTTP {resp.status_code}")
                 data=resp.json()
-                if not isinstance(data, dict) or not data.get("user"):
+                has_user=isinstance(data, dict) and bool(data.get("user"))
+                log.info(
+                    "Perplexity session auth response: status=%s content_type=%s has_user=%s body_length=%s",
+                    resp.status_code,
+                    resp.headers.get("content-type", ""),
+                    has_user,
+                    len(resp.content or b""),
+                )
+                if not has_user:
                     raise UpstreamError("Perplexity session is not authenticated")
             except asyncio.CancelledError:
                 await session.close()
