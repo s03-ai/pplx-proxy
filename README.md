@@ -88,7 +88,7 @@ This starts:
 - `flaresolverr` inside the Compose network at `http://flaresolverr:8191`
 - `pplx-data` volume for session cache, model fallback/discovery caches, uploaded files, and Responses history
 
-FlareSolverr is optional for chat, streaming, MCP, and Responses API. Without it, `/health` still reports service and cookie age, but `remaining_pro` and `remaining_research` stay `null` and quota exhaustion cannot be checked locally.
+FlareSolverr is optional for chat, streaming, MCP, and Responses API. For quota data `/health` tries FlareSolverr first and then falls back to CapMonster Cloud (`cf_clearance` for the Cloudflare-protected `/rest/rate-limit/all`). Check `rate_limit.last_method` and `rate_limit.capmonster.status` in `/health`.
 
 ## Getting Your Cookie
 
@@ -312,6 +312,12 @@ To rebuild and redeploy after code updates:
 | `CUSTOM_PROMPTS` | file | Local prompt block prepended to every LobeHub request |
 | `KEEPALIVE_HOURS` | `6` | Session ping interval |
 | `FLARESOLVERR_URL` | `http://localhost:8191` | FlareSolverr endpoint for `/health` quota data |
+| `PPLX_RATE_LIMIT_METHODS` | `flaresolverr,capmonster` | Order of quota-fetch backends; CapMonster is the fallback |
+| `CAPMONSTER_API_KEY` | *(empty)* | CapMonster Cloud key for the `cf_clearance` fallback (requires `PPLX_UPSTREAM_PROXY`) |
+| `CAPMONSTER_BASE_URL` | `https://api.capmonster.cloud` | CapMonster JSON API base URL |
+| `CAPMONSTER_TIMEOUT_S` / `CAPMONSTER_POLL_INTERVAL_S` | `120` / `2` | Task timeout and polling interval for CapMonster |
+| `FARM_CAPTCHA_STATS_URL` / `FARM_API_KEY` | *(empty)* | Optional Account Farm endpoint and key for proxy CAPTCHA statistics |
+| `PPLX_CAPTCHA_STATS_PROXY_ID` | *(empty)* | Account Farm proxy record ID used for CAPTCHA statistics |
 | `NTFY_TOPIC` | disabled | Unique ntfy.sh topic: maximum 64 characters using letters, numbers, `_`, or `-`; the shared public `pplx-proxy` name is rejected |
 | `NTFY_URL` | `https://ntfy.sh` | ntfy server URL |
 | `NTFY_COOLDOWN_SECS` | `3600` | Min interval between alerts |
@@ -359,7 +365,7 @@ curl -X POST https://your-domain/admin/refresh-cookie \
 
 3. **LobeHub requests always prepend local `CUSTOM_PROMPTS`.** The proxy still detects `role: developer` and system-prompt-like user messages so it can classify the request source, but those upstream prompt blocks are never forwarded. Each LobeHub turn sends `instructions=[CUSTOM_PROMPTS]` plus preserved `history` and current `query`.
 
-4. **Rate limit tracking** uses FlareSolverr (`FLARESOLVERR_URL`, default `http://localhost:8191`) to poll Perplexity's `/rest/rate-limit/all` endpoint with the session cookie. Requires FlareSolverr for quota fields in `/health`. When `remaining_pro` reaches 0, non-auto requests receive HTTP 429; select `auto` explicitly to use the free model.
+4. **Rate limit tracking** polls Perplexity's `/rest/rate-limit/all` endpoint with the session cookie. It tries FlareSolverr (`FLARESOLVERR_URL`) first and falls back to CapMonster Cloud `TurnstileTask` with `cloudflareTaskType: cf_clearance` using the same `PPLX_UPSTREAM_PROXY` and User-Agent. When `remaining_pro` reaches 0, non-auto requests receive HTTP 429; select `auto` explicitly to use the free model.
 
 See AGENTS.md for the full technical breakdown and MANUAL.md troubleshooting section for diagnosis steps.
 

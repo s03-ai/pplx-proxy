@@ -199,8 +199,11 @@ Both notices are stripped from message history via `_strip_appended_notices` bef
 When `remaining_pro <= 0`, non-auto requests fail with HTTP 429; callers may explicitly select `auto`.
 Applied in both `/v1/chat/completions` and `/v1/responses` handlers.
 
-### FlareSolverr Dependency
-Rate limit fetching requires FlareSolverr at `FLARESOLVERR_URL` (default `http://localhost:8191`). Docker Compose runs it as `http://flaresolverr:8191`. Uses `__Secure-next-auth.session-token` cookie injection to authenticate. The Perplexity REST endpoints (`/rest/rate-limit/all`) are behind Cloudflare challenge — curl_cffi cannot bypass it, only FlareSolverr (headless browser) works. FlareSolverr is optional for chat functionality; without it, `/health` marks `flaresolverr.status` as unavailable and quota fields remain null.
+### Rate-Limit CAPTCHA Backends (FlareSolverr + CapMonster)
+The Perplexity REST endpoint `/rest/rate-limit/all` is behind a Cloudflare challenge. `PPLX_RATE_LIMIT_METHODS` (default `flaresolverr,capmonster`) controls the order:
+- `flaresolverr`: uses `FLARESOLVERR_URL` (Compose runs `http://flaresolverr:8191`) with `__Secure-next-auth.session-token` cookie injection.
+- `capmonster`: fallback that fetches the challenge HTML with `curl_cffi` through `PPLX_UPSTREAM_PROXY`, submits a `TurnstileTask` with `cloudflareTaskType: cf_clearance` (websiteKey `xxxxxx`) to `CAPMONSTER_BASE_URL`, receives `cf_clearance`, retries `/rest/rate-limit/all` with the cookie and parses the JSON quota. Requires `CAPMONSTER_API_KEY` and `PPLX_UPSTREAM_PROXY`.
+Optional `_report_captcha_event` posts success/failure and `cost_usd` to `FARM_CAPTCHA_STATS_URL` with `X-Farm-Api-Key` for proxy statistics (`PPLX_CAPTCHA_STATS_PROXY_ID`). `/health` reports `rate_limit.last_method`, `rate_limit.cost_usd` history and both backend statuses. Neither backend is required for chat, streaming, MCP or Responses API; without a working backend quota fields stay null.
 
 ## Critical: Why Models Say "I Can't Access Real-Time Data"
 

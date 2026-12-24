@@ -72,6 +72,16 @@ PPLX_MULTIACCOUNT_KEY=os.getenv("PPLX_MULTIACCOUNT_KEY", "").strip()
 PPLX_MULTIACCOUNT_STORE=Path(os.getenv("PPLX_MULTIACCOUNT_STORE", str(DATA_DIR / ".multi_account_sessions.json")))
 PPLX_SESSION_AFFINITY_TTL_SECONDS=int(os.getenv("PPLX_SESSION_AFFINITY_TTL_SECONDS", "1800"))
 PPLX_ACCOUNT_CONCURRENCY=int(os.getenv("PPLX_ACCOUNT_CONCURRENCY", "1"))
+# CapMonster Cloud fallback for Cloudflare-protected quota endpoint.
+CAPMONSTER_API_KEY=os.getenv("CAPMONSTER_API_KEY", "").strip()
+CAPMONSTER_BASE_URL=os.getenv("CAPMONSTER_BASE_URL", "https://api.capmonster.cloud").rstrip("/")
+CAPMONSTER_TIMEOUT_S=int(os.getenv("CAPMONSTER_TIMEOUT_S", "120"))
+CAPMONSTER_POLL_INTERVAL_S=float(os.getenv("CAPMONSTER_POLL_INTERVAL_S", "2"))
+PPLX_RATE_LIMIT_METHODS=os.getenv("PPLX_RATE_LIMIT_METHODS", "flaresolverr,capmonster")
+# Optional reporting of solved Cloudflare challenges to Account Farm proxy stats.
+FARM_CAPTCHA_STATS_URL=os.getenv("FARM_CAPTCHA_STATS_URL", "").strip()
+FARM_API_KEY=os.getenv("FARM_API_KEY", "").strip()
+PPLX_CAPTCHA_STATS_PROXY_ID=os.getenv("PPLX_CAPTCHA_STATS_PROXY_ID", "").strip()
 
 def _session_kwargs(proxy_override: str = "") -> dict:
     kwargs={"impersonate": PPLX_IMPERSONATE}
@@ -109,59 +119,278 @@ def _model_matches_preference(requested_model: str, actual_model: str) -> bool:
 
 # ─── Rate Limit Tracker ────────────────────────────────────────────────────
 
-_rate_limit={"remaining_pro": None, "remaining_research": None, "updated_at": 0, "last_error": None}
+_rate_limit={"remaining_pro": None, "remaining_research": None, "updated_at": 0, "last_error": None,
+             "last_method": None, "last_cost_usd": 0.0}
 _rate_limit_refresh_task=None
 _rate_limit_lock=threading.Lock()
 _rate_limit_generation=0
+_PPLX_RATE_LIMIT_URL="https://www.perplexity.ai/rest/rate-limit/all"
+
+
+def _capmonster_proxy_fields(proxy_url: str) -> dict:
+    """Convert an HTTP(S)/SOCKS proxy URL to CapMonster task proxy fields."""
+    from urllib.parse import unquote, urlparse
+    raw=str(proxy_url or "").strip()
+    if not raw:
+        return {}
+    try:
+        u=urlparse(raw)
+    except Exception:
+        return {}
+    scheme=(u.scheme or "http").lower()
+    ptype={"http": "http", "https": "https", "socks4": "socks4", "socks5": "socks5", "socks5h": "socks5"}.get(scheme, "")
+    if not ptype or not u.hostname or not u.port:
+        return {}
+    fields={"proxyType": ptype, "proxyAddress": u.hostname, "proxyPort": int(u.port)}
+    if u.username is not None:
+        fields["proxyLogin"]=unquote(u.username)
+    if u.password is not None:
+        fields["proxyPassword"]=unquote(u.password)
+    return fields
+
+
+def _parse_rate_limit_payload(body: str) -> dict:
+    """Parse quota JSON from a direct response or FlareSolverr's HTML wrapper."""
+    import html as _html
+    import re as _re
+    raw=str(body or "")
+    m=_re.search(r"<pre[^>]*>(.*?)</pre>", raw, _re.DOTALL)
+    if m:
+        raw=m.group(1)
+    if "<" in raw[:200] or "&quot;" in raw[:200] or "&#" in raw[:200]:
+        raw=_html.unescape(raw)
+    d=json.loads(raw)
+    if not isinstance(d, dict) or any(
+        type(d.get(field)) is not int or d[field] < 0
+        for field in ("remaining_pro", "remaining_research")
+    ):
+        raise ValueError("Perplexity returned invalid quota counters")
+    return d
+
+
+def _looks_like_cloudflare_challenge(text: str) -> bool:
+    raw=str(text or "").lower()
+    return any(marker in raw for marker in (
+        "just a moment", "challenge-platform", "cf-challenge", "cf_chl", "attention required",
+        "checking your browser", "verify you are human", "turnstile",
+    ))
+
+
+def _capmonster_post(method: str, payload: dict, timeout: float = 30.0) -> dict:
+    """POST to CapMonster JSON API and raise on errorId != 0."""
+    import urllib.request
+    req=urllib.request.Request(
+        f"{CAPMONSTER_BASE_URL}/{method}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data=json.loads(resp.read())
+    if not isinstance(data, dict):
+        raise RuntimeError(f"CapMonster {method} returned invalid response")
+    if int(data.get("errorId") or 0) != 0:
+        code=str(data.get("errorCode") or "UNKNOWN")
+        desc=str(data.get("errorDescription") or "")
+        raise RuntimeError(f"CapMonster {code}: {desc}".strip(": "))
+    return data
+
+
+def _report_captcha_event(solved: bool, *, cost_usd: float = 0.0, method: str = "", error: str = "") -> None:
+    """Best-effort report to Account Farm proxy captcha statistics (never blocks main flow)."""
+    if not (FARM_CAPTCHA_STATS_URL and FARM_API_KEY):
+        return
+    import urllib.request
+    payload={
+        "service": "perplexity_pplx_proxy",
+        "source": f"pplx-proxy:{method or 'rate-limit'}",
+        "kind": "cloudflare_challenge",
+        "solved": bool(solved),
+        "cost_usd": float(cost_usd or 0.0),
+        "proxy_id": PPLX_CAPTCHA_STATS_PROXY_ID,
+        "error": str(error or "")[:240],
+    }
+    try:
+        req=urllib.request.Request(
+            FARM_CAPTCHA_STATS_URL,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "X-Farm-Api-Key": FARM_API_KEY},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resp.read()
+    except Exception as e:
+        log.debug(f"Captcha stats report failed: {type(e).__name__}")
+
+
+def _fetch_rate_limit_via_flaresolverr(token: str) -> dict:
+    """Legacy FlareSolverr path for Cloudflare-protected quota endpoint."""
+    import urllib.request
+    req=urllib.request.Request(f"{FLARESOLVERR_URL}/v1",
+        data=json.dumps({
+            "cmd": "request.get",
+            "url": _PPLX_RATE_LIMIT_URL,
+            "maxTimeout": 20000,
+            "cookies": [{"name": "__Secure-next-auth.session-token", "value": token,
+                         "domain": ".perplexity.ai", "path": "/", "secure": True, "httpOnly": True}]
+        }).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        fs=json.loads(resp.read())
+    solution=fs.get("solution", {}) if isinstance(fs, dict) else {}
+    if not isinstance(fs, dict) or fs.get("status") != "ok" or solution.get("status") != 200:
+        raise RuntimeError("FlareSolverr did not return a successful quota response")
+    return _parse_rate_limit_payload(str(solution.get("response", "")))
+
+
+def _fetch_rate_limit_via_capmonster(cookies: dict) -> tuple[dict, float, bool]:
+    """Fetch quota through CapMonster cf_clearance fallback.
+
+    Returns (quota_dict, cost_usd, challenge_was_detected).
+    """
+    import base64
+    if not CAPMONSTER_API_KEY:
+        raise RuntimeError("CAPMONSTER_API_KEY is not configured")
+    proxy_fields=_capmonster_proxy_fields(PPLX_UPSTREAM_PROXY)
+    if not proxy_fields:
+        raise RuntimeError("CapMonster cf_clearance requires PPLX_UPSTREAM_PROXY")
+
+    session=cffi_requests.Session(
+        headers=DEFAULT_HEADERS.copy(),
+        cookies=cookies,
+        **_session_kwargs(),
+    )
+    cost=0.0
+    challenge_detected=False
+    try:
+        try:
+            resp=session.get(_PPLX_RATE_LIMIT_URL, timeout=30)
+        except Exception as e:
+            raise RuntimeError(f"quota request failed before challenge: {type(e).__name__}") from e
+        status=int(getattr(resp, "status_code", 0) or 0)
+        body=str(getattr(resp, "text", "") or "")
+        if status == 200:
+            return _parse_rate_limit_payload(body), 0.0, False
+        if status not in (403, 429, 503) or not _looks_like_cloudflare_challenge(body):
+            raise RuntimeError(f"quota endpoint returned HTTP {status} without Cloudflare challenge")
+
+        challenge_detected=True
+        challenge_cookies={**cookies, **_cookie_dict(getattr(resp, "cookies", {}))}
+        html_page=body
+        if not html_page:
+            raise RuntimeError("Cloudflare challenge page is empty")
+        task={
+            "type": "TurnstileTask",
+            "websiteURL": _PPLX_RATE_LIMIT_URL,
+            "websiteKey": "xxxxxx",
+            "cloudflareTaskType": "cf_clearance",
+            "htmlPageBase64": base64.b64encode(html_page.encode("utf-8")).decode("ascii"),
+            "userAgent": USER_AGENT,
+            **proxy_fields,
+        }
+        created=_capmonster_post("createTask", {"clientKey": CAPMONSTER_API_KEY, "task": task})
+        task_id=created.get("taskId")
+        if task_id is None:
+            raise RuntimeError("CapMonster createTask returned no taskId")
+        deadline=time.time() + max(5, CAPMONSTER_TIMEOUT_S)
+        cf_clearance=""
+        while time.time() < deadline:
+            result=_capmonster_post("getTaskResult", {"clientKey": CAPMONSTER_API_KEY, "taskId": task_id})
+            status_task=str(result.get("status") or "")
+            if status_task == "ready":
+                solution=result.get("solution") if isinstance(result.get("solution"), dict) else {}
+                cf_clearance=str(solution.get("cf_clearance") or solution.get("token") or "")
+                cost=float(result.get("cost") or 0.0)
+                break
+            if status_task and status_task != "processing":
+                raise RuntimeError(f"CapMonster unexpected task status: {status_task}")
+            time.sleep(max(0.05, CAPMONSTER_POLL_INTERVAL_S))
+        if not cf_clearance:
+            raise RuntimeError("CapMonster did not return cf_clearance in time")
+
+        challenge_cookies["cf_clearance"]=cf_clearance
+        retry=cffi_requests.Session(
+            headers=DEFAULT_HEADERS.copy(),
+            cookies=challenge_cookies,
+            **_session_kwargs(),
+        )
+        try:
+            resp2=retry.get(_PPLX_RATE_LIMIT_URL, timeout=30)
+            status2=int(getattr(resp2, "status_code", 0) or 0)
+            body2=str(getattr(resp2, "text", "") or "")
+            if status2 != 200 or _looks_like_cloudflare_challenge(body2):
+                raise RuntimeError(f"quota endpoint still challenged after cf_clearance (HTTP {status2})")
+            return _parse_rate_limit_payload(body2), cost, True
+        finally:
+            try:
+                retry.close()
+            except Exception:
+                pass
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def _apply_rate_limit_counters(d: dict, generation: int, *, method: str, cost: float) -> bool:
+    with _rate_limit_lock:
+        if generation != _rate_limit_generation:
+            return False
+        _rate_limit.update({
+            "remaining_pro": d["remaining_pro"],
+            "remaining_research": d["remaining_research"],
+            "updated_at": int(time.time()),
+            "last_error": None,
+            "last_method": method,
+            "last_cost_usd": float(cost or 0.0),
+        })
+    log.info(
+        "Rate limit synced via %s: pro=%s, research=%s",
+        method, _rate_limit["remaining_pro"], _rate_limit["remaining_research"],
+    )
+    return True
+
 
 def _fetch_rate_limit_sync():
-    """Fetch rate limits from Perplexity via FlareSolverr. ~10s per call."""
-    import urllib.request
+    """Fetch Perplexity quotas using FlareSolverr first, then CapMonster cf_clearance fallback."""
     with _rate_limit_lock:
         generation=_rate_limit_generation
-    try:
-        cookies=load_cookies()
-        token=cookies.get("__Secure-next-auth.session-token", "")
-        if not token:
-            return None
-        req=urllib.request.Request(f"{FLARESOLVERR_URL}/v1",
-            data=json.dumps({
-                "cmd": "request.get",
-                "url": "https://www.perplexity.ai/rest/rate-limit/all",
-                "maxTimeout": 20000,
-                "cookies": [{"name": "__Secure-next-auth.session-token", "value": token,
-                             "domain": ".perplexity.ai", "path": "/", "secure": True, "httpOnly": True}]
-            }).encode(), headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            fs=json.loads(resp.read())
-        solution=fs.get("solution", {})
-        if fs.get("status") != "ok" or solution.get("status") != 200:
-            raise RuntimeError("FlareSolverr did not return a successful quota response")
-        body=solution.get("response", "")
-        import re as _rl_re
-        m=_rl_re.search(r"<pre[^>]*>(.*?)</pre>", body, _rl_re.DOTALL)
-        raw=m.group(1) if m else body
-        import html
-        d=json.loads(html.unescape(raw))
-        if not isinstance(d, dict) or any(
-            type(d.get(field)) is not int or d[field] < 0
-            for field in ("remaining_pro", "remaining_research")
-        ):
-            raise ValueError("Perplexity returned invalid quota counters")
-        with _rate_limit_lock:
-            if generation != _rate_limit_generation:
-                return None
-            _rate_limit.update({"remaining_pro": d["remaining_pro"],
-                "remaining_research": d["remaining_research"],
-                "updated_at": int(time.time()), "last_error": None})
-        log.info(f"Rate limit synced: pro={_rate_limit['remaining_pro']}, research={_rate_limit['remaining_research']}")
-        return d
-    except Exception as e:
-        with _rate_limit_lock:
-            if generation == _rate_limit_generation:
-                _rate_limit["last_error"]=str(e)
-        log.warning(f"Rate limit fetch failed: {e}")
+    cookies=load_cookies()
+    token=cookies.get("__Secure-next-auth.session-token", "")
+    if not token:
         return None
+    methods=[m.strip().lower() for m in str(PPLX_RATE_LIMIT_METHODS or "").split(",") if m.strip()]
+    errors=[]
+    for method in methods:
+        try:
+            if method == "flaresolverr":
+                d=_fetch_rate_limit_via_flaresolverr(token)
+                if not _apply_rate_limit_counters(d, generation, method="flaresolverr", cost=0.0):
+                    return None
+                _report_captcha_event(True, cost_usd=0.0, method="flaresolverr")
+                return d
+            if method == "capmonster":
+                if not CAPMONSTER_API_KEY:
+                    errors.append("capmonster: CAPMONSTER_API_KEY is not configured")
+                    continue
+                try:
+                    d, cost, detected=_fetch_rate_limit_via_capmonster(cookies)
+                except Exception as e:
+                    # Only report a failed CAPTCHA when a challenge was actually reached.
+                    if "Cloudflare challenge" in str(e) or "cf_clearance" in str(e) or "CapMonster" in str(e):
+                        _report_captcha_event(False, method="capmonster", error=str(e))
+                    raise
+                if not _apply_rate_limit_counters(d, generation, method="capmonster", cost=cost):
+                    return None
+                if detected:
+                    _report_captcha_event(True, cost_usd=cost, method="capmonster")
+                return d
+        except Exception as e:
+            errors.append(f"{method}: {e}")
+    with _rate_limit_lock:
+        if generation == _rate_limit_generation:
+            _rate_limit["last_error"]="; ".join(errors) if errors else "No rate-limit captcha backend configured"
+    if errors:
+        log.warning(f"Rate limit fetch failed: {'; '.join(errors)}")
+    return None
 
 async def _rate_limit_poll_loop():
     """Background task: sync rate limit every 1 hour."""
@@ -1248,7 +1477,19 @@ async def health():
     if (time.time() - _rate_limit["updated_at"]) > 300:
         await _refresh_rate_limit(block=False)
     rl_age=int(time.time() - _rate_limit["updated_at"]) if _rate_limit["updated_at"] else None
-    flaresolverr_status="unavailable" if _rate_limit.get("last_error") else "ok" if _rate_limit.get("updated_at") else "unknown"
+    last_method=_rate_limit.get("last_method")
+    if last_method == "flaresolverr":
+        flaresolverr_status="ok"
+    elif _rate_limit.get("last_error"):
+        flaresolverr_status="unavailable"
+    else:
+        flaresolverr_status="unknown"
+    if last_method == "capmonster":
+        capmonster_status="ok"
+    elif not CAPMONSTER_API_KEY:
+        capmonster_status="not_configured"
+    else:
+        capmonster_status="unknown"
     return {
         "status": "ok", "service": "pplx-proxy", "cookie_age_hours": cache_age,
         "configured_cookie_names": sorted(str(name) for name in load_cookies() if name),
@@ -1257,6 +1498,16 @@ async def health():
         "remaining_pro": _rate_limit.get("remaining_pro"),
         "remaining_research": _rate_limit.get("remaining_research"),
         "rate_limit_age_seconds": rl_age,
+        "rate_limit": {
+            "last_method": last_method,
+            "last_cost_usd": float(_rate_limit.get("last_cost_usd") or 0.0),
+            "methods": [m.strip() for m in str(PPLX_RATE_LIMIT_METHODS or "").split(",") if m.strip()],
+            "capmonster": {
+                "status": capmonster_status,
+                "configured": bool(CAPMONSTER_API_KEY),
+                "base_url": CAPMONSTER_BASE_URL,
+            },
+        },
         "flaresolverr": {
             "status": flaresolverr_status,
             "url": FLARESOLVERR_URL,

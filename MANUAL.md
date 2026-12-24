@@ -109,7 +109,10 @@ All settings live in the `.env` file. Here is the full reference:
 | `DEFAULT_MODEL` | `gpt` | Model used when no model is specified in the request |
 | `PPLX_PROXY_PORT` | `8892` | Port used by the built-in runner and Compose host mapping; pass `--port` explicitly to uvicorn |
 | `DATA_DIR` | project directory | Runtime cookie, model and response stores, discovery caches, and uploads |
-| `FLARESOLVERR_URL` | `http://localhost:8191` | Endpoint for quota data |
+| `FLARESOLVERR_URL` | `http://localhost:8191` | Primary endpoint for quota data |
+| `PPLX_RATE_LIMIT_METHODS` | `flaresolverr,capmonster` | Quota-fetch backend order (CapMonster fallback) |
+| `CAPMONSTER_API_KEY` / `CAPMONSTER_BASE_URL` | *(empty)* / `https://api.capmonster.cloud` | CapMonster Cloud key and URL for `cf_clearance` fallback |
+| `FARM_CAPTCHA_STATS_URL` / `FARM_API_KEY` / `PPLX_CAPTCHA_STATS_PROXY_ID` | *(empty)* | Optional Account Farm proxy CAPTCHA statistics reporting |
 | `KEEPALIVE_HOURS` | `6` | Interval between session validation and cookie-rotation persistence |
 | `PROBE_DISCOVERY_ENABLED` | `true` | Fetch authenticated picker at startup and schedule refreshes |
 | `PROBE_INTERVAL_HOURS` | `24` | Positive interval between picker refreshes |
@@ -421,7 +424,7 @@ In streaming mode, reasoning chunks arrive before content chunks with `delta.rea
 pplx-proxy tracks your Perplexity Pro Search quota (`remaining_pro`) and provides visibility and protection:
 
 **How it works:**
-- On startup, a background task fetches rate limits from Perplexity via FlareSolverr (headless browser, ~10s).
+- On startup, a background task fetches rate limits from Perplexity via FlareSolverr, falling back to CapMonster Cloud `cf_clearance` when FlareSolverr is unavailable or fails.
 - Every 1 hour, the counter re-syncs with Perplexity's actual data.
 - After each Pro Search query (copilot mode), the local counter decrements by 1.
 - When `/health` is requested with missing or stale quota data, it returns cached/null values immediately and schedules refresh in the background.
@@ -434,7 +437,7 @@ This notice is automatically stripped from message history in subsequent API cal
 
 **Quota exhaustion:** When `remaining_pro` reaches 0, non-auto model requests return HTTP 429. Select `auto` (pplx_pro, free tier) explicitly to continue with the free model.
 
-**Requirements:** FlareSolverr must be running at `FLARESOLVERR_URL` (default `http://localhost:8191`) for rate limit syncing. It is optional for chat, streaming, MCP, and Responses API. Without it, `/health` shows `flaresolverr.status: "unavailable"` and quota fields stay `null`.
+**Requirements:** At least one working rate-limit backend: FlareSolverr at `FLARESOLVERR_URL` or CapMonster Cloud (`CAPMONSTER_API_KEY`, using `PPLX_UPSTREAM_PROXY`). Check `/health` fields `rate_limit.last_method` and `rate_limit.capmonster.status`. Backends are optional for chat, streaming, MCP, and Responses API; if both fail, quota fields stay `null`.
 
 ### Responses API (`/v1/responses`)
 
