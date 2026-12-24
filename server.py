@@ -306,8 +306,19 @@ def _fetch_rate_limit_via_capmonster(cookies: dict) -> tuple[dict, float, bool]:
             raise RuntimeError("CapMonster did not return cf_clearance in time")
 
         challenge_cookies["cf_clearance"]=cf_clearance
+        # The quota endpoint is called as a same-origin XHR, not as a document.
+        # Fetch-style navigation hints make Cloudflare accept cf_clearance here.
+        retry_headers=dict(DEFAULT_HEADERS)
+        retry_headers.update({
+            "accept": "*/*",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "referer": "https://www.perplexity.ai/",
+        })
+        retry_headers.pop("sec-fetch-site", None)
+        retry_headers.pop("upgrade-insecure-requests", None)
         retry=cffi_requests.Session(
-            headers=DEFAULT_HEADERS.copy(),
+            headers=retry_headers,
             cookies=challenge_cookies,
             **_session_kwargs(),
         )

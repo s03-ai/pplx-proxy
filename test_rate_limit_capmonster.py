@@ -95,6 +95,11 @@ class RateLimitCapMonsterTests(unittest.TestCase):
         retry_cookies = created_sessions[1].kwargs["cookies"]
         self.assertEqual(retry_cookies["cf_clearance"], "clearance-token")
         self.assertEqual(retry_cookies["__cf_bm"], "transport")
+        retry_headers = created_sessions[1].kwargs["headers"]
+        self.assertEqual(retry_headers["accept"], "*/*")
+        self.assertEqual(retry_headers["sec-fetch-mode"], "cors")
+        self.assertEqual(retry_headers["referer"], "https://www.perplexity.ai/")
+        self.assertNotIn("sec-fetch-site", retry_headers)
 
     def test_sync_falls_back_from_flaresolverr_to_capmonster_and_reports_stats(self):
         quota = {"remaining_pro": 42, "remaining_research": 7}
