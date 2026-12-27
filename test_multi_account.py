@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
+import pytest
 from cryptography.fernet import Fernet
 
-from multi_account import MultiAccountSessionManager
+from multi_account import AccountQueueFull, AccountQueueTimeout, MultiAccountSessionManager
 
 
 class FakeClient:
@@ -93,3 +95,86 @@ def test_affinity_survives_restart_without_exposing_cookie(tmp_path):
         await restored.close()
 
     asyncio.run(check())
+
+
+def test_request_slot_serializes_and_staggers_per_account(tmp_path):
+    manager=MultiAccountSessionManager(
+        tmp_path / "sessions.json",
+        "",
+        lambda cookies, proxy_url="": FakeClient(cookies),
+        account_concurrency=1,
+        start_stagger_ms=80,
+        stagger_jitter_ratio=0.0,
+        max_queue_depth=5,
+        queue_timeout_seconds=5.0,
+    )
+
+    async def exercise():
+        starts: dict[str, list[float]]={"a": [], "b": []}
+        in_flight={"a": 0, "max_a": 0}
+
+        async def work(account_id: str):
+            async with manager.request_slot(account_id):
+                starts[account_id].append(time.monotonic())
+                if account_id == "a":
+                    in_flight["a"] += 1
+                    in_flight["max_a"]=max(in_flight["max_a"], in_flight["a"])
+                await asyncio.sleep(0.02)
+                if account_id == "a":
+                    in_flight["a"] -= 1
+
+        t0=time.monotonic()
+        await asyncio.gather(work("a"), work("a"), work("a"), work("b"))
+        assert in_flight["max_a"] == 1
+        # First request on each account starts immediately (~0ms), subsequent requests on "a" are staggered
+        assert starts["a"][0] - t0 < 0.05
+        assert starts["b"][0] - t0 < 0.05
+        assert starts["a"][1] - starts["a"][0] >= 0.07
+        assert starts["a"][2] - starts["a"][1] >= 0.07
+        stats=manager.session_stats()
+        assert stats["start_stagger_ms"] == 80
+        assert stats["max_queue_depth"] == 5
+        assert stats["queue_timeout_seconds"] == 5.0
+        assert stats["queued_by_account"] == {}
+
+    asyncio.run(exercise())
+
+
+def test_request_slot_enforces_queue_depth_and_timeout(tmp_path):
+    manager=MultiAccountSessionManager(
+        tmp_path / "sessions.json",
+        "",
+        lambda cookies, proxy_url="": FakeClient(cookies),
+        account_concurrency=1,
+        start_stagger_ms=0,
+        max_queue_depth=1,
+        queue_timeout_seconds=0.12,
+    )
+
+    async def exercise():
+        release_first=asyncio.Event()
+        entered_first=asyncio.Event()
+
+        async def hold():
+            async with manager.request_slot("acc1"):
+                entered_first.set()
+                await release_first.wait()
+
+        holder=asyncio.create_task(hold())
+        await entered_first.wait()
+
+        # One queued waiter fills max_queue_depth=1 and then hits queue timeout
+        waiter=asyncio.create_task(manager.acquire_slot("acc1"))
+        await asyncio.sleep(0.02)
+
+        with pytest.raises(AccountQueueFull):
+            await manager.acquire_slot("acc1")
+
+        with pytest.raises(AccountQueueTimeout):
+            await waiter
+
+        release_first.set()
+        await holder
+        assert manager.session_stats()["queued_by_account"] == {}
+
+    asyncio.run(exercise())

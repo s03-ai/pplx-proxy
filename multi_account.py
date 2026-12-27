@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,6 +19,37 @@ class MultiAccountDisabled(RuntimeError):
     """Raised when multi-account mode has not been configured safely."""
 
 
+class AccountSlotUnavailable(RuntimeError):
+    """Raised when an account request queue is full or times out waiting for a slot."""
+
+    def __init__(self, message: str, *, code: str = "rate_limit_exceeded", retry_after: int = 5):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = max(1, int(retry_after))
+
+
+class AccountQueueFull(AccountSlotUnavailable):
+    """Raised when too many requests are already queued for one account."""
+
+    def __init__(self, account_id: str, max_queue_depth: int):
+        super().__init__(
+            f"Perplexity account queue full ({max_queue_depth}) for {account_id}",
+            code="queue_full",
+            retry_after=5,
+        )
+
+
+class AccountQueueTimeout(AccountSlotUnavailable):
+    """Raised when a request times out waiting for an account execution slot."""
+
+    def __init__(self, account_id: str, timeout_seconds: float):
+        super().__init__(
+            f"Timed out after {timeout_seconds:.1f}s waiting for Perplexity account slot ({account_id})",
+            code="queue_timeout",
+            retry_after=5,
+        )
+
+
 class MultiAccountSessionManager:
     """Keep encrypted cookies and live clients isolated by account ID."""
 
@@ -28,6 +60,10 @@ class MultiAccountSessionManager:
         client_factory: Callable[[dict[str, str], str], Any],
         affinity_ttl_seconds: int | None = None,
         account_concurrency: int | None = None,
+        start_stagger_ms: int | None = None,
+        stagger_jitter_ratio: float = 0.2,
+        max_queue_depth: int | None = None,
+        queue_timeout_seconds: float | None = None,
     ):
         self.store_path=store_path
         self.client_factory=client_factory
@@ -36,10 +72,19 @@ class MultiAccountSessionManager:
         self._clients: dict[str, Any]={}
         self._locks: dict[str, asyncio.Lock]={}
         self._slots: dict[str, asyncio.Semaphore]={}
+        self._waiting: dict[str, int]={}
+        self._next_start_at: dict[str, float]={}
         self._affinity: dict[str, dict[str, Any]]={}
         self._round_robin_cursor=0
         self._affinity_ttl_seconds=max(60, int(affinity_ttl_seconds or os.getenv("PPLX_SESSION_AFFINITY_TTL_SECONDS", "1800")))
         self._account_concurrency=max(1, int(account_concurrency or os.getenv("PPLX_ACCOUNT_CONCURRENCY", "1")))
+        raw_stagger=os.getenv("PPLX_START_STAGGER_MS", "1500") if start_stagger_ms is None else start_stagger_ms
+        self._start_stagger_ms=max(0, int(raw_stagger))
+        self._stagger_jitter_ratio=max(0.0, min(0.5, float(stagger_jitter_ratio)))
+        raw_depth=os.getenv("PPLX_QUEUE_DEPTH", "20") if max_queue_depth is None else max_queue_depth
+        self._max_queue_depth=max(0, int(raw_depth))
+        raw_timeout=os.getenv("PPLX_QUEUE_TIMEOUT_SECONDS", "90") if queue_timeout_seconds is None else queue_timeout_seconds
+        self._queue_timeout_seconds=max(0.1, float(raw_timeout))
         self._store_lock=asyncio.Lock()
         self._load()
 
@@ -224,22 +269,76 @@ class MultiAccountSessionManager:
                 self._save()
             return account_id
 
+    async def _pace_start(self, aid: str, remaining_timeout: float) -> float:
+        """Apply per-account burst pacing (0 ms for idle requests, staggered for bursts)."""
+        if self._start_stagger_ms <= 0:
+            return 0.0
+        now=time.monotonic()
+        prev=self._next_start_at.get(aid, 0.0)
+        wait_s=max(0.0, prev - now)
+        if wait_s > remaining_timeout:
+            raise AccountQueueTimeout(aid, self._queue_timeout_seconds)
+        jitter=1.0 + (random.random() * 2.0 - 1.0) * self._stagger_jitter_ratio if self._stagger_jitter_ratio > 0 else 1.0
+        step_s=max(0.001, (self._start_stagger_ms / 1000.0) * jitter)
+        self._next_start_at[aid]=max(now, prev) + step_s
+        if wait_s > 0:
+            await asyncio.sleep(wait_s)
+        return wait_s
+
+    async def acquire_slot(self, account_id: str) -> Callable[[], None]:
+        """Acquire a bounded per-account concurrency slot and apply burst stagger."""
+        aid=self._normalise_affinity_key(account_id) or "__default__"
+        slot=self._slots.setdefault(aid, asyncio.Semaphore(self._account_concurrency))
+        queued=self._waiting.get(aid, 0)
+        if slot.locked() and self._max_queue_depth > 0 and queued >= self._max_queue_depth:
+            raise AccountQueueFull(aid, self._max_queue_depth)
+        started=time.monotonic()
+        self._waiting[aid]=queued + 1
+        try:
+            await asyncio.wait_for(slot.acquire(), timeout=self._queue_timeout_seconds)
+        except asyncio.TimeoutError as exc:
+            raise AccountQueueTimeout(aid, self._queue_timeout_seconds) from exc
+        finally:
+            remaining_waiters=self._waiting.get(aid, 1) - 1
+            if remaining_waiters <= 0:
+                self._waiting.pop(aid, None)
+            else:
+                self._waiting[aid]=remaining_waiters
+
+        released=False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released=True
+                slot.release()
+
+        try:
+            remaining=max(0.0, self._queue_timeout_seconds - (time.monotonic() - started))
+            await self._pace_start(aid, remaining)
+        except BaseException:
+            release()
+            raise
+        return release
+
     @asynccontextmanager
     async def request_slot(self, account_id: str):
         """Serialize work per account while allowing other accounts to proceed."""
-        aid=self._normalise_affinity_key(account_id)
-        slot=self._slots.setdefault(aid, asyncio.Semaphore(self._account_concurrency))
-        await slot.acquire()
+        release=await self.acquire_slot(account_id)
         try:
             yield
         finally:
-            slot.release()
+            release()
 
     def session_stats(self) -> dict[str, Any]:
         now=time.time()
         return {
             "affinity_ttl_seconds": self._affinity_ttl_seconds,
             "account_concurrency": self._account_concurrency,
+            "start_stagger_ms": self._start_stagger_ms,
+            "max_queue_depth": self._max_queue_depth,
+            "queue_timeout_seconds": self._queue_timeout_seconds,
+            "queued_by_account": dict(self._waiting),
             "active_accounts": self._active_account_ids(),
             "sticky_sessions": sum(
                 1 for value in self._affinity.values()

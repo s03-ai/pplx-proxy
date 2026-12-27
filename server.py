@@ -32,7 +32,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 from curl_cffi import requests as cffi_requests
-from multi_account import MultiAccountDisabled, MultiAccountSessionManager
+from multi_account import AccountSlotUnavailable, MultiAccountDisabled, MultiAccountSessionManager
 
 
 class UpstreamError(RuntimeError):
@@ -72,6 +72,9 @@ PPLX_MULTIACCOUNT_KEY=os.getenv("PPLX_MULTIACCOUNT_KEY", "").strip()
 PPLX_MULTIACCOUNT_STORE=Path(os.getenv("PPLX_MULTIACCOUNT_STORE", str(DATA_DIR / ".multi_account_sessions.json")))
 PPLX_SESSION_AFFINITY_TTL_SECONDS=int(os.getenv("PPLX_SESSION_AFFINITY_TTL_SECONDS", "1800"))
 PPLX_ACCOUNT_CONCURRENCY=int(os.getenv("PPLX_ACCOUNT_CONCURRENCY", "1"))
+PPLX_START_STAGGER_MS=int(os.getenv("PPLX_START_STAGGER_MS", "1500"))
+PPLX_QUEUE_DEPTH=int(os.getenv("PPLX_QUEUE_DEPTH", "20"))
+PPLX_QUEUE_TIMEOUT_SECONDS=float(os.getenv("PPLX_QUEUE_TIMEOUT_SECONDS", "90"))
 # CapMonster Cloud fallback for Cloudflare-protected quota endpoint.
 CAPMONSTER_API_KEY=os.getenv("CAPMONSTER_API_KEY", "").strip()
 CAPMONSTER_BASE_URL=os.getenv("CAPMONSTER_BASE_URL", "https://api.capmonster.cloud").rstrip("/")
@@ -1346,6 +1349,9 @@ multi_account_manager=MultiAccountSessionManager(
     ),
     affinity_ttl_seconds=PPLX_SESSION_AFFINITY_TTL_SECONDS,
     account_concurrency=PPLX_ACCOUNT_CONCURRENCY,
+    start_stagger_ms=PPLX_START_STAGGER_MS,
+    max_queue_depth=PPLX_QUEUE_DEPTH,
+    queue_timeout_seconds=PPLX_QUEUE_TIMEOUT_SECONDS,
 )
 
 
@@ -1457,6 +1463,28 @@ async def upstream_error_handler(request: Request, exc: UpstreamError):
     return JSONResponse(status_code=502, content={"error": {
         "message": str(exc), "type": "upstream_error", "param": None, "code": "upstream_error",
     }})
+
+
+@app.exception_handler(AccountSlotUnavailable)
+async def account_slot_unavailable_handler(request: Request, exc: AccountSlotUnavailable):
+    log.warning("Account concurrency queue rejected request: %s", exc)
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(exc.retry_after)},
+        content={"error": {
+            "message": str(exc), "type": "rate_limit_error", "param": None, "code": exc.code,
+        }},
+    )
+
+
+async def _wrap_stream_with_slot(raw_stream, release):
+    """Ensure inner async stream is cleanly closed on disconnect before releasing account slot."""
+    try:
+        async with aclosing(raw_stream):
+            async for chunk in raw_stream:
+                yield chunk
+    finally:
+        release()
 
 
 from fastapi.responses import FileResponse as _FileResponse
@@ -2563,14 +2591,22 @@ async def responses_api(request: Request, _=Depends(verify_api_key)):
         return _responses_public(rec)
 
     if stream:
+        release=await multi_account_manager.acquire_slot("__default__")
+        raw_stream=_stream_responses_api(client, rec, query, mode, model_pref, prepared["follow_up_uuid"], prepared["history"], prepared["current_msg"])
         return StreamingResponse(
-            _stream_responses_api(client, rec, query, mode, model_pref, prepared["follow_up_uuid"], prepared["history"], prepared["current_msg"]),
+            _wrap_stream_with_slot(raw_stream, release),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     try:
-        result=await _responses_collect_answer(client, query, mode, model_pref, prepared["follow_up_uuid"])
+        async with multi_account_manager.request_slot("__default__"):
+            result=await _responses_collect_answer(client, query, mode, model_pref, prepared["follow_up_uuid"])
+    except AccountSlotUnavailable:
+        rec["status"]="failed"
+        rec["error"]={"code": "rate_limit_exceeded", "message": "Perplexity account queue saturated"}
+        _responses_put(rec)
+        raise
     except asyncio.CancelledError:
         rec["status"]="cancelled"
         _responses_put(rec)
@@ -2991,15 +3027,13 @@ async def chat_completions(request: Request, _=Depends(verify_api_key)):
             )
             client=await multi_account_manager.get_client(account_id)
             if body.get("stream"):
-                result=await _chat_completions_impl(request, body, client=client, account_id=account_id)
-                original_iterator=result.body_iterator
-
-                async def stream_with_account_slot():
-                    async with multi_account_manager.request_slot(account_id):
-                        async for chunk in original_iterator:
-                            yield chunk
-
-                result.body_iterator=stream_with_account_slot()
+                release=await multi_account_manager.acquire_slot(account_id)
+                try:
+                    result=await _chat_completions_impl(request, body, client=client, account_id=account_id)
+                except BaseException:
+                    release()
+                    raise
+                result.body_iterator=_wrap_stream_with_slot(result.body_iterator, release)
                 return result
             async with multi_account_manager.request_slot(account_id):
                 return await _chat_completions_impl(request, body, client=client, account_id=account_id)
@@ -3007,7 +3041,17 @@ async def chat_completions(request: Request, _=Depends(verify_api_key)):
             raise HTTPException(503, str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(404, "Perplexity account session not found") from exc
-    return await _chat_completions_impl(request, body)
+    if body.get("stream"):
+        release=await multi_account_manager.acquire_slot("__default__")
+        try:
+            result=await _chat_completions_impl(request, body)
+        except BaseException:
+            release()
+            raise
+        result.body_iterator=_wrap_stream_with_slot(result.body_iterator, release)
+        return result
+    async with multi_account_manager.request_slot("__default__"):
+        return await _chat_completions_impl(request, body)
 
 
 async def _stream_openai(client, query, mode, model_pref, model_name, cid, created, sources, language, follow_up_uuid=None, history=None, current_msg=None):
@@ -3337,8 +3381,10 @@ async def multi_account_chat_completions(account_id: str, request: Request, _=De
     if not isinstance(sources, list):
         raise HTTPException(400, "sources must be an array")
     if body.get("stream"):
+        release=await multi_account_manager.acquire_slot(account_id)
+        raw_stream=_stream_openai(client, prepared["query"], mode, model_pref, model_name, cid, created, sources, language, prepared["follow_up_uuid"], prepared["history"], prepared["current_msg"])
         return StreamingResponse(
-            _stream_openai(client, prepared["query"], mode, model_pref, model_name, cid, created, sources, language, prepared["follow_up_uuid"], prepared["history"], prepared["current_msg"]),
+            _wrap_stream_with_slot(raw_stream, release),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-PPLX-Route": "external"},
         )
@@ -3347,21 +3393,22 @@ async def multi_account_chat_completions(account_id: str, request: Request, _=De
     actual_model=None
     thinking_parts=[]
     completed=False
-    async with aclosing(client.search(prepared["query"], mode, model_pref, sources, language, prepared["follow_up_uuid"])) as upstream:
-        async for chunk in upstream:
-            backend_uuid=chunk.get("backend_uuid", backend_uuid)
-            actual_model=chunk.get("actual_model", actual_model)
-            if chunk.get("error"):
-                raise HTTPException(502, chunk)
-            if chunk.get("thinking"):
-                thinking_parts.append(chunk["thinking"])
-            elif chunk.get("done"):
-                full=chunk.get("answer", full)
+    async with multi_account_manager.request_slot(account_id):
+        async with aclosing(client.search(prepared["query"], mode, model_pref, sources, language, prepared["follow_up_uuid"])) as upstream:
+            async for chunk in upstream:
+                backend_uuid=chunk.get("backend_uuid", backend_uuid)
                 actual_model=chunk.get("actual_model", actual_model)
-                completed=True
-                break
-            else:
-                full=chunk.get("answer", full)
+                if chunk.get("error"):
+                    raise HTTPException(502, chunk)
+                if chunk.get("thinking"):
+                    thinking_parts.append(chunk["thinking"])
+                elif chunk.get("done"):
+                    full=chunk.get("answer", full)
+                    actual_model=chunk.get("actual_model", actual_model)
+                    completed=True
+                    break
+                else:
+                    full=chunk.get("answer", full)
     if not completed or not full.strip():
         raise HTTPException(502, "Upstream ended without a complete answer")
     full=_clean_response(full)
